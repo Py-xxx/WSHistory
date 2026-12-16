@@ -64,6 +64,14 @@ Uncompressed (it is small, and it is fetched most often). Fetch it with `If-None
 `days` is sorted **newest first**, so a client wanting "the last N days" reads a prefix and
 stops. `url` is absolute so the client never has to construct one.
 
+`datasets` (optional, added 2026-12) points to the indexes of other datasets, today only
+`hourly` (below). It is an added top-level key, so the schema stays 1; a consumer that does not
+know it ignores it.
+
+```json
+"datasets": { "hourly": "https://github.com/<owner>/<repo>/releases/download/manifest/hourly-manifest.json" }
+```
+
 ## Daily file
 
 `wsh_YYYY-MM-DD.json.gz` — gzip of a single JSON object. One file covers one **UTC day**.
@@ -144,9 +152,123 @@ most recent row per (item, variant)** — never assume one file prices everythin
    (~26 MB of objects per year at this size) while destroying the ability to offer deeper
    history later. Keep everything.
 
+## Hourly dataset
+
+A second dataset, separate from the daily one above: **Warframe.Market's own hourly
+statistics for every tradable item**, archived because Warframe.Market only ever serves the last
+48 hours. It starts the night the collector (`scripts/wshourly.py`) was first deployed; there is
+no way to recover hours from before that.
+
+### Attribution
+
+The data is **Warframe.Market's** (`/v1/items/{slug}/statistics`), fetched by this project and
+republished unchanged. Every hourly file and the hourly manifest carry
+`"source": "warframe.market"`, and that attribution must survive any change to this format.
+
+### How it is collected
+
+- Once a night from 00:30 UTC, at most **one request every 2.5 s** for the whole Pi, shared with
+  the Pulse bot through one gate (docs/DEPLOY.md, "The Pi-wide WFM gate"); ~2.7 h for ~4,000 items, with
+  the same request headers WarStonks sends (`Language: en`, `Platform: pc`, `Crossplay: true`).
+  The Pi shares a home IP with a WarStonks user; it backs off on 429 and stops for the night when
+  Warframe.Market keeps refusing.
+- A run at time *t* holds [*t* − 48 h, *t*]. Day *D* is published after the run on *D* + 2 has
+  finished, so two runs overlap on it and a row seen twice keeps the later copy (an hour seen while
+  still being aggregated is replaced by the finished figure). If that second run never finishes,
+  *D* goes out once *D* + 3 begins, when no run can add to it.
+
+### Where
+
+| Artifact | Location |
+|---|---|
+| `hourly-manifest.json` | asset on the `manifest` release, next to `manifest.json` |
+| `wshh_YYYY-MM-DD_closed.json.gz` | asset on the `hourly-YYYY-MM` release |
+| `wshh_YYYY-MM-DD_live.json.gz` | asset on the `hourly-YYYY-MM` release |
+
+A separate index, not a section of `manifest.json`: builds that only know the daily dataset never
+see it, and the two jobs never write the same file.
+
+### `hourly-manifest.json`
+
+```json
+{
+  "schema": 1,
+  "source": "warframe.market",
+  "endpoint": "/v1/items/{slug}/statistics",
+  "updated_at": "2026-12-18T03:02:11Z",
+  "days": [
+    {
+      "day": "2026-12-16",
+      "items": 3961,
+      "items_missing": 35,
+      "coverage_hours": 24,
+      "files": {
+        "closed": { "file": "wshh_2026-12-16_closed.json.gz", "url": "https://…", "bytes": 612345, "sha256": "…", "rows": 51234 },
+        "live":   { "file": "wshh_2026-12-16_live.json.gz",   "url": "https://…", "bytes": 2512345, "sha256": "…", "rows": 199876 }
+      }
+    }
+  ]
+}
+```
+
+`days` is newest first. `items` is how many items have at least one row that day;
+`items_missing` how many listed items have none (a failed fetch, or an item delisted mid-run);
+`coverage_hours` how many distinct hours appear. A day the collector only partly saw (its first
+night, a Pi that was off) is still published, with fewer `coverage_hours`: consumers should read
+it as "what was seen", not as "no trades in the other hours".
+
+### Day files
+
+One UTC day, split in two so a consumer can take only what it needs:
+
+- `_closed`: `order_type` `closed` (completed trades), from `statistics_closed`.
+- `_live`: `order_type` `buy` and `sell` (the order book each hour), from `statistics_live`.
+  About four times the size of `_closed`.
+
+```json
+{
+  "schema": 1,
+  "day": "2026-12-15",
+  "kind": "closed",
+  "source": "warframe.market",
+  "endpoint": "/v1/items/{slug}/statistics",
+  "generated_at": "2026-12-17T03:01:40Z",
+  "runs": ["2026-12-16T0030Z", "2026-12-17T0030Z"],
+  "coverage_hours": 24,
+  "items": 3961,
+  "items_missing": ["5835a4c3…"],
+  "columns": ["item_id","domain","order_type","mod_rank","subtype","amber_stars","cyan_stars",
+              "datetime","volume","min_price","max_price","open_price","closed_price",
+              "avg_price","wa_price","median","moving_avg","donch_top","donch_bot"],
+  "rows": [
+    ["54a74455e779892d5e5156bd","48hours","closed",0,null,null,null,"2026-12-15T01:00:00.000+00:00",1,3.0,3.0,3.0,3.0,3.0,3.0,3.0,null,3.0,2.0]
+  ]
+}
+```
+
+- **Rows are Warframe.Market's, verbatim**: values, nulls and the `datetime` string as served.
+  Two changes only: `id` (Warframe.Market's per-row random id, meaningless elsewhere, and it
+  defeats compression) is dropped, and closed rows get `order_type: "closed"` (Warframe.Market's
+  closed rows carry no `order_type`; live rows already say `buy`/`sell`).
+- `item_id` is the Warframe.Market item id, the same key as the daily dataset and WarStonks'
+  `item_key`. `domain` says which of Warframe.Market's series the row came from: `48hours`
+  (hourly buckets) or `90days` (one daily bucket; the file holds the one dated that day).
+- `columns` is authoritative, as in the daily files. A field Warframe.Market adds later is
+  appended after the known ones; a consumer ignores columns it does not know.
+- A row is identified by `item_id, domain, order_type, mod_rank, subtype, amber_stars,
+  cyan_stars, datetime`. Rows are sorted by those fields.
+- An hour with no trades has no closed row; an item with no orders has no live row. Accumulate
+  across days and never assume a file covers every item.
+- Nothing is derived here. Mapping rows to WarStonks' variants, choosing between `48hours` and
+  `90days`, and any modelling stay in the app, exactly as for the live API.
+
+The rules above (immutable dated files, conditional fetches, nothing deleted) apply unchanged.
+A day file is never rewritten once its day is in `hourly-manifest.json`.
+
 ## Versioning
 
-`schema` is an integer in both the manifest and every daily file.
+`schema` is an integer in both manifests and every day file. The two datasets version
+independently: the hourly dataset's `schema` 1 is not the daily dataset's `schema` 1.
 
 - Adding a column, or a new optional top-level key → same `schema`.
 - Changing a column's meaning, removing one, or changing row structure → increment.

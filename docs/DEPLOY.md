@@ -107,6 +107,93 @@ Run it late enough that "late" means late — 09:00 UTC is about six hours past 
 Add it as a second pm2 app with `cron_restart: '0 9 * * *'`, or as a plain crontab line; it
 needs no token, so it is the one part that can run unprivileged.
 
+## 6. The hourly collector (`wshistory-hourly`)
+
+A second pm2 app in the same `ecosystem.config.js`: once a night it asks Warframe.Market for
+every item's hourly statistics, slowly, and publishes finished days (docs/FORMAT.md, "Hourly
+dataset"). Same token, same env file.
+
+```bash
+sudo cp scripts/wshistory.py scripts/wshourly.py ecosystem.config.js /opt/wshistory/
+sudo chmod +x /opt/wshistory/wshourly.py
+
+# The spool holds raw responses for ~3 nights (~100 MB a night). Owned by the pm2 user.
+# /var/lib/wshistory also holds `wfm-gate`, the Pi-wide WFM gate (below), created on first use.
+sudo install -d -m 0755 -o pi -g pi /var/lib/wshistory /var/lib/wshistory/hourly
+```
+
+**Trial first** (20 items, nothing published, files written to `./wshh-out`):
+
+```bash
+cd /tmp && WSH_SPOOL=/tmp/wshh-trial /opt/wshistory/wshourly.py collect --max-items 20 --dry-run
+# (uses the real gate, /var/lib/wshistory/wfm-gate, so a trial never overlaps another WFM caller)
+ls -la /tmp/wshh-out
+```
+
+Then start it. Starting does not crawl in the daytime: outside 22:00–05:00 UTC the script only
+publishes from the spool and exits, so the first real run is the next 00:30 UTC.
+
+```bash
+cd /opt/wshistory
+pm2 start ecosystem.config.js --only wshistory-hourly
+pm2 ls        # wshistory-hourly listed (stopped between runs, like wshistory)
+pm2 save
+```
+
+What to expect:
+
+| When | What |
+|---|---|
+| First night, ~00:30–03:00 UTC | `pm2 logs wshistory-hourly` shows progress every 250 items, then `run complete`. Nothing is published yet, except the day before yesterday, which goes out partly covered. |
+| Second night | The first full day is published: one line per day with item count, rows and KiB for `_closed` and `_live`. **Note those sizes**: they decide how much WarStonks backfills. |
+| Every night after | One day published, the spool trimmed. |
+
+The first night's numbers are the real measure of the dataset. A trial from the Mac
+(2026-12-16, 20 items) projected ~0.6 MB/day for `_closed` and ~2.5 MB/day for `_live`.
+
+### The Pi-wide WFM gate
+
+Everything on the Pi that calls Warframe.Market (this collector, and the Pulse bot) shares one
+limit: **at most one request every 2.5 s for the whole Pi**. The Pi shares a home IP with a
+WarStonks user whose app may be scanning at 2.5 req/s, and Warframe.Market's limit (3 req/s) is
+per IP. The gate is a file and a lock; every caller, in any language, follows this protocol:
+
+| | |
+|---|---|
+| File | `/var/lib/wshistory/wfm-gate` (env `WSH_WFM_GATE`), owned by the pm2 user, mode `0664`. Create it if missing. |
+| Content | One decimal number and a newline: the Unix time, in seconds, of the last request sent from the Pi (e.g. `1797476500.123`). Empty or unreadable means 0. |
+| Lock | An exclusive `flock(2)` on the file (`fcntl.flock(fd, LOCK_EX)` in Python; in Node the `fs-ext` package's `flockSync(fd, 'ex')` or an equivalent `flock` binding). Advisory: every caller must take it. |
+
+Per Warframe.Market request:
+
+1. Open the file read-write (create it if missing) and take the exclusive lock (blocking).
+2. Read the number `last`. If it is more than an hour in the future, treat it as 0 (broken clock or file).
+3. Wait until `now ≥ last + 2.5` (sleep while holding the lock; that is what makes it Pi-wide).
+4. Note `sent_at = now`, send the request, wait for it to finish.
+5. Truncate the file and write `sent_at`.
+6. Release the lock and close the file.
+
+After an HTTP 429 (Warframe.Market asked the IP to slow down): take the lock, write
+`now + wait − 2.5` if that is later than the current value (so everyone waits `wait` seconds;
+use `Retry-After` when sent), release. A caller may space its own requests wider than 2.5 s
+(the collector does after a 429) but never narrower.
+
+The collector holds the lock only for one request at a time, so the bot's user commands get
+turns between its requests; the bot's background jobs pause at night by its own schedule.
+Implementation: `WfmGate` in `scripts/wshourly.py`.
+
+### If something goes wrong
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `outside the night window` at every start | Expected in daytime | Nothing; or `--anytime` to force a run by hand |
+| `HTTP 429, waiting …` lines | Warframe.Market asked us to slow down (or a WarStonks session on the same IP was busy) | Nothing: the pace doubles and recovers, and the gate holds the bot off too. Many in a row stop the night; the next night resumes |
+| `PermissionError` on `wfm-gate` | The gate file was created by another user (e.g. the bot under a different account) | `sudo chown pi:pi /var/lib/wshistory/wfm-gate && sudo chmod 664 /var/lib/wshistory/wfm-gate`; run both under the same user |
+| `answered 403; stopping for the night` | Warframe.Market refused the client outright | Stop the app (`pm2 stop wshistory-hourly`) and find out why before running it again |
+| `run stopped early: time budget` | The run took over 5 h | Check the logs for slow responses; `--max-hours` raises the budget |
+| A day missing from `hourly-manifest.json` after a Pi outage | No run reached that day within its 3-day window | Hours not fetched within 48 h are gone at the source; the day is published from whatever runs saw it |
+| Spool growing past ~400 MB | Days not publishing (token, GitHub down), so runs are kept | Fix the publish error in `pm2 logs`; `wshourly.py publish` retries without fetching |
+
 ## Why a missed run does not lose a day
 
 pm2 has **no equivalent of systemd's `Persistent=true`** — if the Pi is off at 03:07, that

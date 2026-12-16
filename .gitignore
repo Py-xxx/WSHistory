@@ -7,3 +7,5 @@
 *.env
 __pycache__/
 data.md
+# wshourly.py --dry-run output.
+wshh-out/

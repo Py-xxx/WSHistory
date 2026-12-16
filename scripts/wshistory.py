@@ -48,6 +48,7 @@ COLUMNS = [
 
 MANIFEST_TAG = "manifest"
 MANIFEST_NAME = "manifest.json"
+HOURLY_MANIFEST_URL = "https://github.com/{repo}/releases/download/manifest/hourly-manifest.json"
 
 # Identifies us to relics.run so the operator can see who is calling and reach us. Being
 # anonymous is what gets a polite integration blocked.
@@ -187,7 +188,7 @@ class GitHub:
                 return None
             raise
 
-    def ensure_release(self, tag: str, name: str) -> dict:
+    def ensure_release(self, tag: str, name: str, body: str | None = None) -> dict:
         existing = self.release_by_tag(tag)
         if existing:
             return existing
@@ -195,7 +196,7 @@ class GitHub:
         return self._call(
             "POST", f"https://api.github.com/repos/{self.repo}/releases",
             data=json.dumps({"tag_name": tag, "name": name,
-                             "body": f"Daily price history. Source: {SOURCE}. See docs/FORMAT.md."}).encode(),
+                             "body": body or f"Daily price history. Source: {SOURCE}. See docs/FORMAT.md."}).encode(),
             content_type="application/json",
         )
 
@@ -232,6 +233,10 @@ def write_manifest(github: GitHub, manifest: dict) -> None:
     manifest["schema"] = SCHEMA
     manifest["source"] = SOURCE
     manifest["updated_at"] = f"{dt.datetime.now(dt.timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+    # Optional pointer to the second dataset (FORMAT.md, "Hourly dataset"). An added top-level key,
+    # so the schema stays 1 and builds that predate it ignore it. Only this process writes this
+    # file; the hourly job writes its own manifest, so the two never race.
+    manifest["datasets"] = {"hourly": HOURLY_MANIFEST_URL.format(repo=github.repo)}
     # Newest first, so a client wanting the last N days reads a prefix and stops.
     manifest["days"].sort(key=lambda entry: entry["day"], reverse=True)
     release = github.ensure_release(MANIFEST_TAG, "Manifest")

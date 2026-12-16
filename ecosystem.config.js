@@ -1,4 +1,4 @@
-// pm2 process definition for the daily publisher.
+// pm2 process definitions: the daily publisher, and the nightly hourly-statistics collector.
 //
 // This is a *oneshot* job, not a service, which pm2 needs to be told explicitly:
 //
@@ -28,6 +28,25 @@ module.exports = {
 
       out_file: '/var/log/wshistory/out.log',
       error_file: '/var/log/wshistory/err.log',
+      merge_logs: true,
+      time: true,
+    },
+    {
+      // Hourly Warframe.Market statistics for every item (docs/FORMAT.md, "Hourly dataset").
+      // Nightly, slow: one request every 2.5 s through the Pi-wide WFM gate (docs/DEPLOY.md), ~2.7 h. 00:30 UTC = 02:30 SAST. The script
+      // refuses to fetch outside 22:00-05:00 UTC, so `pm2 start` in daytime only publishes.
+      name: 'wshistory-hourly',
+      script: 'wshourly.py',
+      interpreter: 'python3',
+      args: 'collect',
+      cwd: '/opt/wshistory',
+      env: { WSH_SPOOL: '/var/lib/wshistory/hourly', WSH_WFM_GATE: '/var/lib/wshistory/wfm-gate' },
+
+      autorestart: false,
+      cron_restart: '30 0 * * *',
+
+      out_file: '/var/log/wshistory/hourly-out.log',
+      error_file: '/var/log/wshistory/hourly-err.log',
       merge_logs: true,
       time: true,
     },

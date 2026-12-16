@@ -24,6 +24,15 @@ This moves that to **one fetch per day, globally**:
 
 
 
+## Hourly dataset
+
+A second dataset, published alongside: **Warframe.Market's hourly statistics for every
+tradable item**, one file per UTC day. Warframe.Market only serves the last 48 hours, so this
+archive is the only way to keep them; it starts the night the collector was deployed. The data is
+**Warframe.Market's**, republished unchanged (every file records `"source": "warframe.market"`),
+fetched once a night at one request every 2.5 seconds (a limit the whole Pi shares). WarStonks uses it so a new install starts
+with a month of hourly history instead of an empty chart.
+
 ## Setup
 
 Deployment on the Raspberry Pi (pm2): **[docs/DEPLOY.md](docs/DEPLOY.md)**
