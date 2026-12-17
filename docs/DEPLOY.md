@@ -118,7 +118,8 @@ sudo cp scripts/wshistory.py scripts/wshourly.py ecosystem.config.js /opt/wshist
 sudo chmod +x /opt/wshistory/wshourly.py
 
 # The spool holds raw responses for ~3 nights (~100 MB a night). Owned by the pm2 user.
-# /var/lib/wshistory also holds `wfm-gate`, the Pi-wide WFM gate (below), created on first use.
+# /var/lib/wshistory also holds `wfm-gate` and `wfm-gate.collector`, the Pi-wide WFM gate and the
+# collector's run lock (below), created on first use.
 sudo install -d -m 0755 -o pi -g pi /var/lib/wshistory /var/lib/wshistory/hourly
 ```
 
@@ -162,10 +163,15 @@ per IP. The gate is a file and a lock; every caller, in any language, follows th
 |---|---|
 | File | `/var/lib/wshistory/wfm-gate` (env `WSH_WFM_GATE`), owned by the pm2 user, mode `0664`. Create it if missing. |
 | Content | One decimal number and a newline: the Unix time, in seconds, of the last request sent from the Pi (e.g. `1797476500.123`). Empty or unreadable means 0. |
-| Lock | An exclusive `flock(2)` on the file (`fcntl.flock(fd, LOCK_EX)` in Python; in Node the `fs-ext` package's `flockSync(fd, 'ex')` or an equivalent `flock` binding). Advisory: every caller must take it. |
+| Lock | An exclusive `flock(2)` on the file (`fcntl.flock(fd, LOCK_EX)` in Python). Node has no flock: the Pulse bot keeps a small python3 helper running that holds it (`scripts/wfm-gate-helper.py` in Pulse). Advisory: every caller must take it. |
+| Run lock | `<gate>.collector` (`/var/lib/wshistory/wfm-gate.collector`): the collector holds an exclusive `flock` on it for its whole run. Callers test it without blocking (`LOCK_SH \| LOCK_NB`); while it is held, the bot's background jobs (scanner, tracking, catalog) wait. The kernel drops it if the collector dies. |
 
 Per Warframe.Market request:
 
+0. *Background callers only* (the collector): first wait **without** the lock until 0.25 s
+   before `last + 2.5` (read the file unlocked for the estimate). A request already blocked on
+   the lock then takes the next turn instead of racing for it. User-facing callers (the bot's
+   commands) skip this and block on the lock straight away.
 1. Open the file read-write (create it if missing) and take the exclusive lock (blocking).
 2. Read the number `last`. If it is more than an hour in the future, treat it as 0 (broken clock or file).
 3. Wait until `now ≥ last + 2.5` (sleep while holding the lock; that is what makes it Pi-wide).
@@ -178,9 +184,11 @@ After an HTTP 429 (Warframe.Market asked the IP to slow down): take the lock, wr
 use `Retry-After` when sent), release. A caller may space its own requests wider than 2.5 s
 (the collector does after a 429) but never narrower.
 
-The collector holds the lock only for one request at a time, so the bot's user commands get
-turns between its requests; the bot's background jobs pause at night by its own schedule.
-Implementation: `WfmGate` in `scripts/wshourly.py`.
+The collector holds the lock only for one request at a time and waits for its turns unlocked,
+so a bot user command waiting on the lock always gets the very next turn (at most one 2.5 s step
+behind the collector, not two). The bot's background jobs pause for as long as the run lock is
+held. Implementation: `WfmGate` (`call`, `back_off`, `collector_running`) in
+`scripts/wshourly.py`; the bot's side is `src/market/gate.js` in Pulse.
 
 ### If something goes wrong
 
@@ -189,6 +197,7 @@ Implementation: `WfmGate` in `scripts/wshourly.py`.
 | `outside the night window` at every start | Expected in daytime | Nothing; or `--anytime` to force a run by hand |
 | `HTTP 429, waiting …` lines | Warframe.Market asked us to slow down (or a WarStonks session on the same IP was busy) | Nothing: the pace doubles and recovers, and the gate holds the bot off too. Many in a row stop the night; the next night resumes |
 | `PermissionError` on `wfm-gate` | The gate file was created by another user (e.g. the bot under a different account) | `sudo chown pi:pi /var/lib/wshistory/wfm-gate && sudo chmod 664 /var/lib/wshistory/wfm-gate`; run both under the same user |
+| `another collector run holds the gate's run lock` | A second `collect` started while one was running (e.g. a hand-run trial during the nightly run) | Nothing: the running one carries on; start the trial after it finishes |
 | `answered 403; stopping for the night` | Warframe.Market refused the client outright | Stop the app (`pm2 stop wshistory-hourly`) and find out why before running it again |
 | `run stopped early: time budget` | The run took over 5 h | Check the logs for slow responses; `--max-hours` raises the budget |
 | A day missing from `hourly-manifest.json` after a Pi outage | No run reached that day within its 3-day window | Hours not fetched within 48 h are gone at the source; the day is published from whatever runs saw it |

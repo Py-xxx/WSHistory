@@ -207,9 +207,98 @@ class Gate(unittest.TestCase):
             wshourly.WfmGate(path, interval=0.1).call(lambda: None)
             self.assertLess(time.time() - started, 0.5)
 
+    def test_a_request_waiting_on_the_lock_gets_the_next_turn(self):
+        """The bot's user commands block on the lock straight away; the collector waits unlocked
+        until just before its turn, so the waiting request is never pushed back a turn."""
+        import fcntl
+        import multiprocessing
+        interval = 0.4
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "wfm-gate")
+            log_path = os.path.join(folder, "sent")
+            open(log_path, "w").close()
+            worker = multiprocessing.Process(target=_gate_worker, args=(path, log_path, 6, interval))
+            worker.start()
+            try:
+                # Right after one of the collector's sends, as the bot would most often arrive.
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    with open(log_path) as handle:
+                        if len(handle.read().split()) >= 2:
+                            break
+                    time.sleep(0.005)
+                waiting_since = time.time()
+                descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
+                fcntl.flock(descriptor, fcntl.LOCK_EX)  # what the bot's helper does
+                try:
+                    last = float(os.read(descriptor, 64).decode().strip() or 0)
+                    time.sleep(max(0.0, last + interval - time.time()))
+                    sent_at = time.time()
+                    os.ftruncate(descriptor, 0)
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    os.write(descriptor, f"{sent_at:.3f}\n".encode())
+                finally:
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                    os.close(descriptor)
+            finally:
+                worker.join(15)
+            self.assertLess(sent_at - waiting_since, interval + 0.15, "the bot took the next turn")
+            with open(log_path) as handle:
+                stamps = sorted([float(line) for line in handle] + [sent_at])
+            gaps = [later - earlier for earlier, later in zip(stamps, stamps[1:])]
+            self.assertGreaterEqual(min(gaps), interval - 0.01, gaps)
 
-def _gate_worker(path, log_path, count):
-    gate = wshourly.WfmGate(path, interval=0.2)
+    def test_the_run_lock_is_held_for_a_run_and_a_second_run_is_refused(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as folder:
+            gate = wshourly.WfmGate(os.path.join(folder, "wfm-gate"), interval=0.1)
+
+            def held() -> bool:
+                descriptor = os.open(gate.path + ".collector", os.O_RDONLY)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    return False
+                except BlockingIOError:
+                    return True
+                finally:
+                    os.close(descriptor)
+
+            with gate.collector_running():
+                self.assertTrue(held())
+                with self.assertRaises(wshourly.Fatal):
+                    with wshourly.WfmGate(gate.path).collector_running():
+                        pass
+            self.assertFalse(held())
+
+    def test_collect_runs_under_the_run_lock(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "wfm-gate")
+            seen = {}
+
+            def fake_collect(args, repo, gate):
+                descriptor = os.open(path + ".collector", os.O_RDONLY)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    seen["held"] = False
+                except BlockingIOError:
+                    seen["held"] = True
+                finally:
+                    os.close(descriptor)
+                return "run"
+
+            original = wshourly._collect
+            wshourly._collect = fake_collect
+            try:
+                args = type("Args", (), {"wfm_gate": path})()
+                self.assertEqual(wshourly.collect(args, "owner/repo"), "run")
+            finally:
+                wshourly._collect = original
+            self.assertTrue(seen["held"])
+
+
+def _gate_worker(path, log_path, count, interval=0.2):
+    gate = wshourly.WfmGate(path, interval=interval)
     for _ in range(count):
         def send():
             with open(log_path, "a") as handle:

@@ -33,6 +33,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import fcntl
 import gzip
@@ -66,6 +67,8 @@ DEFAULT_SPOOL = "/var/lib/wshistory/hourly"
 DEFAULT_WFM_GATE = "/var/lib/wshistory/wfm-gate"
 # One Warframe.Market request per this many seconds for the whole Pi (collector and bot together).
 PI_WFM_INTERVAL = 2.5
+# The collector waits unlocked until this long before its turn, then takes the gate (WfmGate.call).
+UNLOCKED_LEAD = 0.25
 
 # The same request headers WarStonks sends, so the archive holds exactly what the app would see.
 WFM_HEADERS = {
@@ -123,6 +126,11 @@ class WfmGate:
     from the Pi. A caller takes an exclusive `flock` on it, waits until `interval` seconds have
     passed since that time, sends its request, writes the time it sent it, and releases the lock.
     A value in the future is a back-off another process asked for after a 429: wait for it too.
+
+    The collector is background work, so it yields: it waits *unlocked* until just before its
+    turn and only then takes the lock. A Pulse user command already blocked on the lock therefore
+    always gets the next turn. And for the whole run it holds `<gate>.collector`
+    (`collector_running`), which tells the bot to hold its own background jobs.
     """
 
     def __init__(self, path: str, interval: float = PI_WFM_INTERVAL) -> None:
@@ -151,9 +159,23 @@ class WfmGate:
         os.lseek(descriptor, 0, os.SEEK_SET)
         os.write(descriptor, f"{stamp:.3f}\n".encode())
 
+    def _peek(self) -> float:
+        """The last request's time, read without the lock (an estimate for waiting unlocked)."""
+        try:
+            with open(self.path, "rb") as handle:
+                last = float(handle.read(64).decode().strip() or 0)
+        except (OSError, ValueError):
+            return 0.0
+        return 0.0 if last > time.time() + 3600 else last
+
     def call(self, send, interval: float | None = None):
         """Run `send()` (one Warframe.Market request) under the gate and return its result."""
         spacing = max(self.interval, interval or 0.0)
+        # Wait unlocked until just before our turn, so a request already blocked on the lock
+        # (the bot's user commands block straight away) takes the next turn instead of racing us.
+        early = self._peek() + spacing - UNLOCKED_LEAD - time.time()
+        if early > 0:
+            time.sleep(early)
         descriptor = self._open()
         try:
             wait = self._read(descriptor) + spacing - time.time()
@@ -164,6 +186,22 @@ class WfmGate:
                 return send()
             finally:
                 self._write(descriptor, sent_at)
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
+
+    @contextlib.contextmanager
+    def collector_running(self):
+        """Hold `<gate>.collector` for a whole run: the bot's background jobs pause while it is
+        held, and the kernel drops it if this process dies. A second run is refused."""
+        descriptor = os.open(self.path + ".collector", os.O_RDWR | os.O_CREAT, 0o664)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(descriptor)
+            raise Fatal("another collector run holds the gate's run lock")
+        try:
+            yield
         finally:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
             os.close(descriptor)
@@ -284,11 +322,19 @@ def choose_run(spool: str, now: dt.datetime, resume_hours: float) -> str:
 
 
 def collect(args, repo: str) -> str:
-    """Walk every item once. Returns the run directory. Never publishes."""
+    """Walk every item once. Returns the run directory. Never publishes.
+
+    Holds the gate's run lock throughout, so the Pulse bot holds its background jobs meanwhile
+    (its user commands still get turns between ours)."""
+    gate = WfmGate(args.wfm_gate)
+    with gate.collector_running():
+        return _collect(args, repo, gate)
+
+
+def _collect(args, repo: str, gate: WfmGate) -> str:
     now = utc_now()
     run = choose_run(args.spool, now, args.resume_hours)
     items_path = os.path.join(run, "items.json")
-    gate = WfmGate(args.wfm_gate)
     items = read_json(items_path, None)
     if items is None:
         items = fetch_item_list(repo, gate)
