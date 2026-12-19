@@ -31,6 +31,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 SCHEMA = 1
 SOURCE = "relics.run"
@@ -214,6 +215,37 @@ class GitHub:
         return created["browser_download_url"]
 
 
+def published_asset(release: dict, filename: str, day: str, repo: str) -> tuple[bytes, int] | None:
+    """The day file already on the release, as (bytes, row count); None when absent or unusable.
+
+    A day file is never replaced once it is good: its bytes are what the manifest's sha256 must
+    describe. This matters when the manifest we read was stale (a second run minutes after the
+    first gets a cached copy): the file is there, and a fresh transform has another generated_at.
+    """
+    asset = next((a for a in release.get("assets", []) if a["name"] == filename), None)
+    if asset is None:
+        return None
+    request = urllib.request.Request(
+        asset["browser_download_url"], headers={"User-Agent": f"WSHistory/1.0 (+https://github.com/{repo})"})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            payload = response.read()
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise Fatal(f"{filename}: could not read the published file, HTTP {error.code}") from error
+        return None
+    except urllib.error.URLError as error:
+        raise Fatal(f"{filename}: could not read the published file: {error.reason}") from error
+    try:
+        body = json.loads(gzip.decompress(payload))
+        if body["schema"] == SCHEMA and body["day"] == day and body["rows"]:
+            return payload, len(body["rows"])
+    except (OSError, EOFError, zlib.error, ValueError, KeyError, TypeError):
+        pass
+    log(f"{filename}: the published file is damaged, replacing it")
+    return None
+
+
 # ── manifest ────────────────────────────────────────────────────────────────────────────────
 
 def load_manifest(github: GitHub) -> dict:
@@ -258,7 +290,6 @@ def publish_day(github: GitHub, manifest: dict, day: str) -> bool:
         log(f"{day}: not published upstream yet")
         return False
 
-    payload, row_count = transform(raw, day, github.repo)
     filename = f"wsh_{day}.json.gz"
     tag = f"data-{day[:7]}"
 
@@ -266,7 +297,14 @@ def publish_day(github: GitHub, manifest: dict, day: str) -> bool:
     # never advertise a file that is not there; the reverse (an asset not yet indexed) is
     # harmless and self-corrects on the next run.
     release = github.ensure_release(tag, f"Price history {day[:7]}")
-    url = github.upload_asset(release, filename, payload, "application/gzip", replace=False)
+    existing = published_asset(release, filename, day, github.repo)
+    if existing:
+        payload, row_count = existing
+        url = next(a["browser_download_url"] for a in release["assets"] if a["name"] == filename)
+        log(f"{day}: file already published, indexing it as it is")
+    else:
+        payload, row_count = transform(raw, day, github.repo)
+        url = github.upload_asset(release, filename, payload, "application/gzip", replace=True)
 
     manifest["days"].append({
         "day": day,
