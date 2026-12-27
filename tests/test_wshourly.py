@@ -297,6 +297,55 @@ class Gate(unittest.TestCase):
             self.assertTrue(seen["held"])
 
 
+class CatchUp(unittest.TestCase):
+    """The 2026-12-21 outage: power back in daytime, and that night's run cut short."""
+
+    NOW = dt.datetime(2026, 12, 23, 6, 8, tzinfo=UTC)
+
+    def main_in_daytime(self, spool, now):
+        """Runs `collect` at `now` with the fetch and the publish stubbed; returns what ran."""
+        ran = []
+        saved = (wshourly.collect, wshourly.publish, wshourly.utc_now, sys.argv)
+        wshourly.collect = lambda *a: ran.append("collect")
+        wshourly.publish = lambda *a: ran.append("publish") or 0
+        wshourly.utc_now = lambda: now
+        sys.argv = ["wshourly.py", "--repo", "o/r", "--env-file", "/nonexistent", "--spool", spool,
+                    "collect", "--dry-run"]
+        try:
+            self.assertEqual(wshourly.main(), 0)
+        finally:
+            wshourly.collect, wshourly.publish, wshourly.utc_now, sys.argv = saved
+        return ran
+
+    def test_an_outage_is_caught_up_in_daytime(self):
+        with tempfile.TemporaryDirectory() as spool:
+            make_run(spool, dt.datetime(2026, 12, 20, 0, 30, tzinfo=UTC), {"a": payload()})
+            make_run(spool, dt.datetime(2026, 12, 21, 0, 30, tzinfo=UTC), {}, done=False)
+            self.assertEqual(self.main_in_daytime(spool, self.NOW), ["collect", "publish"])
+
+    def test_a_normal_daytime_start_only_publishes(self):
+        with tempfile.TemporaryDirectory() as spool:
+            make_run(spool, dt.datetime(2026, 12, 23, 0, 30, tzinfo=UTC), {"a": payload()})
+            for hour in (6, 21):
+                self.assertEqual(self.main_in_daytime(spool, self.NOW.replace(hour=hour)), ["publish"])
+
+    def test_a_first_install_waits_for_the_night(self):
+        with tempfile.TemporaryDirectory() as spool:
+            self.assertFalse(wshourly.missed_a_night(spool, self.NOW))
+
+    def test_a_response_cut_short_is_fetched_again(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "a.json.gz")
+            whole = gzip.compress(b'{"payload": {}}')
+            self.assertFalse(wshourly.is_fetched(path))
+            for broken in (b"", whole[:-6], b"\0" * 40, gzip.compress(b"")):
+                with open(path, "wb") as handle:
+                    handle.write(broken)
+                self.assertFalse(wshourly.is_fetched(path), broken)
+            wshourly.write_bytes_atomic(path, whole)
+            self.assertTrue(wshourly.is_fetched(path))
+
+
 def _gate_worker(path, log_path, count, interval=0.2):
     gate = wshourly.WfmGate(path, interval=interval)
     for _ in range(count):

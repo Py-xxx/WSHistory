@@ -132,7 +132,9 @@ ls -la /tmp/wshh-out
 ```
 
 Then start it. Starting does not crawl in the daytime: outside 22:00–05:00 UTC the script only
-publishes from the spool and exits, so the first real run is the next 00:30 UTC.
+publishes from the spool and exits, so the first real run is the next 00:30 UTC. The exception is a
+missed night: when the last finished run started over 25 hours ago, it fetches at any hour, because
+Warframe.Market only keeps 48 hours.
 
 ```bash
 cd /opt/wshistory
@@ -194,7 +196,8 @@ held. Implementation: `WfmGate` (`call`, `back_off`, `collector_running`) in
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `outside the night window` at every start | Expected in daytime | Nothing; or `--anytime` to force a run by hand |
+| `outside the night window … not fetching` at every start | Expected in daytime | Nothing; or `--anytime` to force a run by hand |
+| `outside the night window … catching up now` | A night was missed (the Pi was off) | Nothing: it fetches once, ~2.7 h, at the usual pace |
 | `HTTP 429, waiting …` lines | Warframe.Market asked us to slow down (or a WarStonks session on the same IP was busy) | Nothing: the pace doubles and recovers, and the gate holds the bot off too. Many in a row stop the night; the next night resumes |
 | `PermissionError` on `wfm-gate` | The gate file was created by another user (e.g. the bot under a different account) | `sudo chown pi:pi /var/lib/wshistory/wfm-gate && sudo chmod 664 /var/lib/wshistory/wfm-gate`; run both under the same user |
 | `another collector run holds the gate's run lock` | A second `collect` started while one was running (e.g. a hand-run trial during the nightly run) | Nothing: the running one carries on; start the trial after it finishes |

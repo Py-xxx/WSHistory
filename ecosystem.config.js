@@ -34,7 +34,8 @@ module.exports = {
     {
       // Hourly Warframe.Market statistics for every item (docs/FORMAT.md, "Hourly dataset").
       // Nightly, slow: one request every 2.5 s through the Pi-wide WFM gate (docs/DEPLOY.md), ~2.7 h. 00:30 UTC = 02:30 SAST. The script
-      // refuses to fetch outside 22:00-05:00 UTC, so `pm2 start` in daytime only publishes.
+      // refuses to fetch outside 22:00-05:00 UTC, so `pm2 start` in daytime only publishes, unless a
+      // night was missed: then it catches up at once.
       name: 'wshistory-hourly',
       script: 'wshourly.py',
       interpreter: 'python3',

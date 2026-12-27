@@ -167,7 +167,7 @@ republished unchanged. Every hourly file and the hourly manifest carry
 
 ### How it is collected
 
-- Once a night from 00:30 UTC, at most **one request every 2.5 s** for the whole Pi, shared with
+- Once a night from 00:30 UTC (and once in the daytime after a missed night), at most **one request every 2.5 s** for the whole Pi, shared with
   the Pulse bot through one gate (docs/DEPLOY.md, "The Pi-wide WFM gate"); ~2.7 h for ~4,000 items, with
   the same request headers WarStonks sends (`Language: en`, `Platform: pc`, `Crossplay: true`).
   The Pi shares a home IP with a WarStonks user; it backs off on 429 and stops for the night when

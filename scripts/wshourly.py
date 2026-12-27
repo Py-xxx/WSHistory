@@ -46,6 +46,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from wshistory import (  # noqa: E402  (sibling module, deployed alongside)
@@ -67,6 +68,8 @@ DEFAULT_SPOOL = "/var/lib/wshistory/hourly"
 DEFAULT_WFM_GATE = "/var/lib/wshistory/wfm-gate"
 # One Warframe.Market request per this many seconds for the whole Pi (collector and bot together).
 PI_WFM_INTERVAL = 2.5
+# A finished run older than this means last night's was missed: fetch at any hour (missed_a_night).
+CATCH_UP_AFTER = dt.timedelta(hours=25)
 # The collector waits unlocked until this long before its turn, then takes the gate (WfmGate.call).
 UNLOCKED_LEAD = 0.25
 
@@ -305,6 +308,9 @@ def write_bytes_atomic(path: str, payload: bytes) -> None:
     temporary = f"{path}.tmp"
     with open(temporary, "wb") as handle:
         handle.write(payload)
+        # On disk before the rename: a power cut on 2026-12-21 left renamed but empty responses.
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(temporary, path)
 
 
@@ -319,6 +325,25 @@ def choose_run(spool: str, now: dt.datetime, resume_hours: float) -> str:
     path = os.path.join(spool, "runs", now.strftime(RUN_FORMAT))
     os.makedirs(path, exist_ok=True)
     return path
+
+
+def is_fetched(path: str) -> bool:
+    """A response is on disk and not cut short: gzip's trailer is checked, not only its presence."""
+    try:
+        with gzip.open(path, "rb") as handle:
+            return bool(handle.read())
+    except (OSError, EOFError, zlib.error):
+        return False
+
+
+def missed_a_night(spool: str, now: dt.datetime) -> bool:
+    """True when the last finished run is over a day old, so tonight's may be too late.
+
+    Warframe.Market serves 48 hours: after an outage, every hour waited until the night is an hour
+    of history lost for good. A spool without a finished run is a first install, not an outage."""
+    finished = [started for started, path in list_runs(spool)
+                if os.path.exists(os.path.join(path, "DONE"))]
+    return bool(finished) and now - finished[-1] > CATCH_UP_AFTER
 
 
 def collect(args, repo: str) -> str:
@@ -350,7 +375,7 @@ def _collect(args, repo: str, gate: WfmGate) -> str:
     def pending() -> list[dict]:
         return [item for item in items
                 if item["slug"] not in gone
-                and not os.path.exists(os.path.join(run, f"{item['slug']}.json.gz"))]
+                and not is_fetched(os.path.join(run, f"{item['slug']}.json.gz"))]
 
     delay = args.delay
     consecutive_failures = 0
@@ -708,7 +733,10 @@ def main() -> int:
         hour, start_hour, end_hour = utc_now().hour, int(start_hour), int(end_hour)
         at_night = start_hour <= hour or hour < end_hour if start_hour > end_hour \
             else start_hour <= hour < end_hour
-        if not at_night:
+        if not at_night and missed_a_night(args.spool, utc_now()):
+            log(f"collect: {hour:02d}:00 UTC is outside the night window {args.night}, but the last "
+                "finished run is over a day old; catching up now")
+        elif not at_night:
             # `pm2 start` runs a job at once; a two-hour crawl in daytime would share the home IP
             # with a user's WarStonks session. Publishing from the spool is harmless, so do that.
             log(f"collect: {hour:02d}:00 UTC is outside the night window {args.night}; "
